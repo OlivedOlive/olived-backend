@@ -13,6 +13,9 @@ export interface EnquiryDeps {
   log: Pick<Console, "info" | "warn" | "error">;
 }
 
+/** A person takes at least this long to fill in the form; bots send almost at once. */
+const HUMAN_MIN_MS = 3000;
+
 /** Quote requests from the website forms. Mounted at /api/enquiries. */
 export function enquiryRoutes({ config, store, mailer, log }: EnquiryDeps) {
   const router = Router();
@@ -30,10 +33,19 @@ export function enquiryRoutes({ config, store, mailer, log }: EnquiryDeps) {
   router.post("/", limiter, async (req: Request, res: Response) => {
     const body: unknown = req.body ?? {};
 
-    // Honeypot: bots fill every field. Pretend success, store nothing.
-    if (typeof body === "object" && body !== null && "website" in body && (body as { website?: unknown }).website) {
-      res.status(200).json({ success: true, mailed: false });
-      return;
+    // Honeypot: bots fill every field and send at once. A filled hidden field alone is not enough, as
+    // browser autofill and password managers fill it too; it is spam only when the form was also sent
+    // within a few seconds of appearing (or without that timing, as scripts posting directly do).
+    const raw = (typeof body === "object" && body !== null ? body : {}) as { website?: unknown; fillMs?: unknown; email?: unknown };
+    if (raw.website) {
+      const fillMs = typeof raw.fillMs === "number" ? raw.fillMs : null;
+      const from = String(raw.email ?? "unknown").slice(0, 120);
+      if (fillMs === null || fillMs < HUMAN_MIN_MS) {
+        log.warn(`[enquiries] Dropped as spam (hidden field filled, sent ${fillMs === null ? "without timing" : `after ${fillMs} ms`}), from ${from}: not saved, not emailed`);
+        res.status(200).json({ success: true, mailed: false });
+        return;
+      }
+      log.info(`[enquiries] Hidden field filled by the browser (autofill or an extension) for ${from}, after ${Math.round(fillMs / 1000)} s: treated as a person`);
     }
 
     const parsed = enquirySchema.safeParse(body);

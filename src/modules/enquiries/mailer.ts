@@ -150,7 +150,7 @@ export function createMailer(config: Config, log: Pick<Console, "warn" | "error"
     async sendEnquiry(enquiry) {
       const { subject, text, html } = renderEnquiryEmail(enquiry);
       try {
-        await transport.sendMail({
+        const info = await transport.sendMail({
           from,
           to: config.MAIL_TO,
           replyTo: { name: enquiry.fullName, address: enquiry.email },
@@ -158,9 +158,10 @@ export function createMailer(config: Config, log: Pick<Console, "warn" | "error"
           text,
           html,
         });
+        log.warn(`[mailer] ✉ Sent to ${config.MAIL_TO}: "${subject}" · ${config.SMTP_HOST} answered: ${info.response}`);
         return true;
       } catch (err) {
-        log.error("[mailer] Failed to send enquiry email:", err);
+        log.error("[mailer] ✉ FAILED to send enquiry email:", err);
         return false;
       }
     },

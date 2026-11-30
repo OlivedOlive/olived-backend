@@ -110,6 +110,16 @@ describe("POST /api/enquiries", () => {
     expect(ctx.saved).toHaveLength(0);
   });
 
+  it("drops a filled hidden field sent at once, but keeps a person's enquiry filled by autofill", async () => {
+    const bot = await request(ctx.app).post("/api/enquiries").send({ ...base, source: "home", website: "http://spam.example", fillMs: 400 });
+    expect(bot.status).toBe(200);
+    expect(ctx.saved).toHaveLength(0);
+
+    const person = await request(ctx.app).post("/api/enquiries").send({ ...base, source: "home", website: "http://localhost:3000/", fillMs: 8000 });
+    expect(person.status).toBe(201);
+    expect(ctx.saved).toHaveLength(1);
+  });
+
   it("still succeeds when email is not configured, reporting mailed=false", async () => {
     const { app } = setup({ mailed: false });
     const res = await request(app).post("/api/enquiries").send({ ...base, source: "home" });
