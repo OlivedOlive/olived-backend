@@ -38,6 +38,8 @@ export const enquirySchema = z
     message: multiLine(5000),
     /** Honeypot — must stay empty. Checked before validation in the route. */
     website: z.string().optional(),
+    /** Milliseconds the visitor spent on the form, measured in the browser. */
+    fillMs: z.number().int().min(0).optional(),
   })
   .superRefine((data, ctx) => {
     const required = (field: keyof typeof data, message: string) => {
