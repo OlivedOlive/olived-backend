@@ -10,7 +10,7 @@ export const SESSION_COOKIE = "olived_studio_session";
 
 export type Auth = {
   sessionId: string;
-  user: { id: string; email: string; name: string };
+  user: { id: string; email: string; name: string; username: string | null; avatarUrl: string | null };
   organization: { id: string; name: string };
   role: Role;
 };
@@ -23,6 +23,10 @@ declare global {
     }
   }
 }
+
+/** Where the browser loads a user's profile picture; the version part changes with each new picture. */
+export const avatarUrl = (user: { id: string; avatarKey: string | null }) =>
+  user.avatarKey ? `/api/studio/profile/avatar/${user.id}?v=${user.avatarKey.slice(0, 8)}` : null;
 
 const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
 
@@ -87,10 +91,10 @@ export function loadAuth(db: Db, config: Config): RequestHandler {
         await db.session.update({ where: { id: session.id }, data: { expiresAt: new Date(Date.now() + length) } });
         setSessionCookie(config, res, token);
       }
-      const { id, email, name } = session.user;
+      const { id, email, name, username } = session.user;
       req.auth = {
         sessionId: session.id,
-        user: { id, email, name },
+        user: { id, email, name, username, avatarUrl: avatarUrl(session.user) },
         organization: { id: membership.organization.id, name: membership.organization.name },
         role: membership.role,
       };

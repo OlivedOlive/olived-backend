@@ -23,6 +23,15 @@ model Organization {
   id        String   @id @default(cuid())
   name      String   @db.VarChar(160)
   country   String?  @db.VarChar(2)
+  /// Business details, filled in by the company's admin from the account page.
+  legalName    String? @db.VarChar(200)
+  businessType String? @db.VarChar(40)
+  taxId        String? @db.VarChar(60)
+  address      String? @db.VarChar(500)
+  city         String? @db.VarChar(120)
+  postalCode   String? @db.VarChar(20)
+  phone        String? @db.VarChar(40)
+  website      String? @db.VarChar(200)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -41,6 +50,11 @@ model User {
   email        String   @unique @db.VarChar(254)
   name         String   @db.VarChar(120)
   passwordHash String   @db.VarChar(255)
+  /// Optional second way to log in. Lower case: letters, digits, dot, dash, underscore.
+  username     String?  @unique @db.VarChar(30)
+  /// The profile picture: a file in STUDIO_FILES_DIR/avatars, and its image type.
+  avatarKey    String?  @db.VarChar(64)
+  avatarType   String?  @db.VarChar(20)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 

@@ -174,6 +174,93 @@ describe.skipIf(!url)("API with MySQL", () => {
     expect(weak.body.fields.password).toBeDefined();
   });
 
+  it("sets a username, then logs in with it as well as with the email", async () => {
+    const agent = await signUp("named@example.com");
+    const saved = await agent.post("/api/studio/auth/profile").send({ name: "Sam Ben Ali", username: "Sam.Olive" }).expect(200);
+    expect(saved.body.user).toMatchObject({ name: "Sam Ben Ali", username: "sam.olive" });
+
+    await request(app).post("/api/studio/auth/login").send({ login: "SAM.OLIVE", password: "long enough password" }).expect(200);
+    await request(app).post("/api/studio/auth/login").send({ login: "named@example.com", password: "long enough password" }).expect(200);
+    const wrong = await request(app).post("/api/studio/auth/login").send({ login: "sam.olive", password: "nope" }).expect(401);
+    expect(wrong.body.error).toMatch(/username/);
+
+    // Taken by someone else, or not a valid username.
+    const other = await signUp("other-name@example.com");
+    const taken = await other.post("/api/studio/auth/profile").send({ name: "Other", username: "sam.olive" }).expect(409);
+    expect(taken.body.fields.username).toMatch(/taken/);
+    const bad = await other.post("/api/studio/auth/profile").send({ name: "Other", username: "a@b" }).expect(400);
+    expect(bad.body.fields.username).toBeDefined();
+
+    // Clearing it leaves only the email to log in with.
+    await agent.post("/api/studio/auth/profile").send({ name: "Sam", username: "" }).expect(200);
+    await request(app).post("/api/studio/auth/login").send({ login: "sam.olive", password: "long enough password" }).expect(401);
+  });
+
+  it("saves the company's business details, for its admin only", async () => {
+    const agent = await signUp("biz@example.com");
+    const details = {
+      name: "Oliva Trading", legalName: "Oliva Trading GmbH", businessType: "IMPORTER", taxId: "DE123456789",
+      address: "Hafenstraße 1", city: "Hamburg", postalCode: "20457", country: "de", phone: "+49 40 123456", website: "www.oliva.example",
+    };
+    const saved = await agent.post("/api/studio/auth/company").send(details).expect(200);
+    expect(saved.body.organization).toMatchObject({ ...details, country: "DE" });
+    const me = await agent.get("/api/studio/auth/me").expect(200);
+    expect(me.body.organization).toMatchObject({ name: "Oliva Trading", city: "Hamburg", businessType: "IMPORTER" });
+
+    const bad = await agent.post("/api/studio/auth/company").send({ ...details, businessType: "PIRATE", phone: "call me" }).expect(400);
+    expect(Object.keys(bad.body.fields)).toEqual(expect.arrayContaining(["businessType", "phone"]));
+
+    // A member of the company can see the details but not change them.
+    const { id: userId } = me.body.user;
+    await db.membership.updateMany({ where: { userId }, data: { role: "CLIENT_MEMBER" } });
+    await agent.post("/api/studio/auth/company").send(details).expect(403);
+  });
+
+  it("uploads a profile picture that only the company and OLIVED can see", async () => {
+    const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000", "hex");
+    const agent = await signUp("face@example.com");
+    const up = await agent.post("/api/studio/profile/avatar").set("Content-Type", "image/png").send(png).expect(201);
+    expect(up.body.avatarUrl).toMatch(/^\/api\/studio\/profile\/avatar\/\w+\?v=/);
+    const me = await agent.get("/api/studio/auth/me").expect(200);
+    expect(me.body.user.avatarUrl).toBe(up.body.avatarUrl);
+    const file = await agent.get(up.body.avatarUrl).expect(200);
+    expect(file.headers["content-type"]).toBe("image/png");
+
+    // Another company cannot load it; an SVG or a file pretending to be a PNG is refused.
+    const stranger = await signUp("stranger@example.com");
+    await stranger.get(up.body.avatarUrl).expect(404);
+    await agent.post("/api/studio/profile/avatar").set("Content-Type", "image/svg+xml").send("<svg></svg>").expect(400);
+    await agent.post("/api/studio/profile/avatar").set("Content-Type", "image/png").send(Buffer.from("not a png")).expect(400);
+
+    await agent.post("/api/studio/profile/avatar/delete").expect(200);
+    expect((await agent.get("/api/studio/auth/me").expect(200)).body.user.avatarUrl).toBeNull();
+    await agent.get(up.body.avatarUrl).expect(404);
+  });
+
+  it("sends a question to the OLIVED inbox, with a copy to the user", async () => {
+    const agent = await signUp("help@example.com");
+    const other = await signUp("help-other@example.com");
+    const { body } = await newDesign(agent);
+    const otherDesign = (await newDesign(other)).body.design.id;
+    const before = sentEmails.length;
+
+    const bad = await agent.post("/api/studio/support").send({ topic: "nope", subject: "x", message: "short" }).expect(400);
+    expect(Object.keys(bad.body.fields)).toEqual(expect.arrayContaining(["topic", "subject", "message"]));
+    // Another company's design cannot be named.
+    await agent.post("/api/studio/support").send({ topic: "design", subject: "About it", message: "Is the logo big enough?", designId: otherDesign }).expect(400);
+
+    await agent.post("/api/studio/support")
+      .send({ topic: "barcode", subject: "Which GTIN?", message: "Where do I get the barcode number?", designId: body.design.id, page: "/studio/help" })
+      .expect(201);
+    const [toOlived, copy] = sentEmails.slice(before) as ((typeof sentEmails)[number] & { html: string })[];
+    expect(toOlived).toMatchObject({ subject: "Studio question: Which GTIN? · Company help@example.com", replyTo: { address: "help@example.com" } });
+    expect(toOlived!.to).toBeUndefined();
+    expect(toOlived!.text).toContain("Barcode and GTIN");
+    expect(toOlived!.text).toContain("Spring");
+    expect(copy).toMatchObject({ to: "help@example.com", subject: "We received your question: Which GTIN?" });
+    await request(app).post("/api/studio/support").send({ topic: "how", subject: "Hello", message: "Not logged in at all" }).expect(401);
+  });
+
   it("stores only a hash of the session token", async () => {
     const res = await client().post("/api/studio/auth/login").send({ email: "a@example.com", password: "long enough password" });
     const token = /olived_studio_session=([^;]+)/.exec(res.headers["set-cookie"]![0]!)![1]!;
@@ -285,10 +372,20 @@ describe.skipIf(!url)("API with MySQL", () => {
 
     const reviewer = client();
     await reviewer.post("/api/studio/auth/login").send({ email: "reviewer@example.com", password: "long enough password" }).expect(200);
+    const emailsBefore = sentEmails.length;
     await reviewer
       .post(`/api/studio/review/designs/${id}/decision`)
       .send({ decision: "CHANGES_REQUESTED", comment: "Logo too small" })
       .expect(200);
+
+    // The client's people get an email too, to their own address, with the comment.
+    expect(sentEmails.length).toBe(emailsBefore + 1);
+    const email = sentEmails.at(-1)! as (typeof sentEmails)[number] & { html: string };
+    expect(email.to).toBe("changes@example.com");
+    expect(email.subject).toBe("Changes requested: Spring");
+    expect(email.text).toContain("Logo too small");
+    expect(email.html).toContain("Logo too small");
+    expect(email.text).toContain(`/studio/designs/${id}?step=review#messages`);
 
     const { design } = (await agent.get(`/api/studio/designs/${id}`).expect(200)).body;
     expect(design.status).toBe("CHANGES_REQUESTED");
@@ -456,6 +553,14 @@ describe.skipIf(!url)("API with MySQL", () => {
     const { body } = await newDesign(buyer);
     const id = body.design.id;
     await buyer.post(`/api/studio/designs/${id}/versions`).send({ content: { fields: { ...sales, barcode: "6191234567897" }, colors } }).expect(201);
+    // The page sends the flat label just before submitting; the sender has a username and a picture.
+    const jpeg = Buffer.from("ffd8ffe000104a46494600", "hex");
+    await stranger.post(`/api/studio/designs/${id}/preview`).set("Content-Type", "image/jpeg").send(jpeg).expect(404);
+    await buyer.post(`/api/studio/designs/${id}/preview`).set("Content-Type", "image/jpeg").send(Buffer.from("not a jpeg")).expect(400);
+    await buyer.post(`/api/studio/designs/${id}/preview`).set("Content-Type", "image/jpeg").send(jpeg).expect(201);
+    await buyer.post("/api/studio/auth/profile").send({ name: "Sam", username: "sam.buyer" }).expect(200);
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+    await buyer.post("/api/studio/profile/avatar").set("Content-Type", "image/png").send(png).expect(201);
     const emailsBefore = sentEmails.length;
     await buyer.post(`/api/studio/designs/${id}/submit`).expect(200);
 
@@ -473,13 +578,27 @@ describe.skipIf(!url)("API with MySQL", () => {
     expect(email.text).toContain("6191234567897");
     expect(email.text).toContain(`/studio/admin/designs/${id}`);
     expect(email.replyTo?.address).toBe("notify-buyer@example.com");
+    expect(email.text).toContain("Sam (@sam.buyer)");
+    const withPictures = email as typeof email & { html: string; attachments?: { cid: string; contentType: string }[] };
+    expect(withPictures.attachments?.map((a) => [a.cid, a.contentType])).toEqual([
+      ["sender-picture@olived", "image/png"],
+      ["flat-label@olived", "image/jpeg"],
+    ]);
+    expect(withPictures.html).toContain("cid:flat-label@olived");
+    expect(withPictures.html).toContain("@sam.buyer");
 
     // The conversation: the client writes, OLIVED answers, each side is told.
     await buyer.post(`/api/studio/designs/${id}/messages`).send({ body: "  " }).expect(400);
     await buyer.post(`/api/studio/designs/${id}/messages`).send({ body: "Can we use a darker green?" }).expect(201);
+    // One email to the OLIVED inbox, answering to the client.
+    expect(sentEmails.at(-1)).toMatchObject({ subject: "New message about Spring · Company notify-buyer@example.com", replyTo: { address: "notify-buyer@example.com" } });
+    expect(sentEmails.at(-1)!.to).toBeUndefined();
     expect((await admin.get("/api/studio/notifications").expect(200)).body.notifications[0])
       .toMatchObject({ type: "design.message", body: "Sam: Can we use a darker green?" });
     await admin.post(`/api/studio/admin/designs/${id}/messages`).send({ body: "Yes, any green above 4.5:1 contrast works." }).expect(201);
+    // And the client's people get the reply by email.
+    expect(sentEmails.at(-1)).toMatchObject({ to: "notify-buyer@example.com", subject: "OLIVED replied about Spring" });
+    expect(sentEmails.at(-1)!.text).toContain("4.5:1 contrast");
     const thread = (await buyer.get(`/api/studio/designs/${id}/messages`).expect(200)).body.messages;
     expect(thread.map((m: { fromStaff: boolean; body: string }) => [m.fromStaff, m.body])).toEqual([
       [false, "Can we use a darker green?"],

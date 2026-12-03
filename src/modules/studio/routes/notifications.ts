@@ -3,7 +3,7 @@ import { z } from "zod";
 import { authOf, requireAuth } from "../auth/session.js";
 import type { Db } from "../db.js";
 import { HttpError } from "../errors.js";
-import { onMessage } from "../notifications.js";
+import { onMessage, type MailContext } from "../notifications.js";
 
 const listSchema = z.object({ take: z.coerce.number().int().min(1).max(100).default(30) });
 const readSchema = z.object({ ids: z.array(z.string().min(1).max(40)).max(200).optional() });
@@ -48,13 +48,15 @@ export const listMessages = (db: Db, designId: string) =>
   db.designMessage.findMany({ where: { designId }, orderBy: { createdAt: "asc" }, take: 500, select: messageView });
 
 /** Adds a message to a design's conversation and tells the other side. */
-export async function postMessage(db: Db, designId: string, author: { id: string; name: string }, fromStaff: boolean, body: string) {
+export async function postMessage(
+  db: Db, designId: string, author: { id: string; name: string; email?: string }, fromStaff: boolean, body: string, mail: MailContext = {},
+) {
   const design = await db.design.findUnique({ where: { id: designId }, select: { id: true } });
   if (!design) throw new HttpError(404, "Design not found.");
   const message = await db.designMessage.create({
     data: { designId, authorId: author.id, authorName: author.name.slice(0, 120), fromStaff, body },
     select: messageView,
   });
-  await onMessage(db, designId, author, fromStaff, body);
+  await onMessage(db, designId, author, fromStaff, body, mail);
   return message;
 }
