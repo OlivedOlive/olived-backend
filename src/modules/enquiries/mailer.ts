@@ -7,6 +7,8 @@ export type OlivedEmail = {
   subject: string; text: string; html: string; replyTo?: { name: string; address: string };
   /** Another recipient than MAIL_TO, for example a user's own address for a password code. */
   to?: string;
+  /** Pictures shown inside the email, referenced from the HTML as cid:<cid>. */
+  attachments?: { filename: string; content: Buffer; contentType: string; cid: string }[];
 };
 
 export interface Mailer {
@@ -168,7 +170,9 @@ export function createMailer(config: Config, log: Pick<Console, "warn" | "error"
     async send(email) {
       const to = email.to ?? config.MAIL_TO;
       try {
-        const info = await transport.sendMail({ from, to, replyTo: email.replyTo, subject: email.subject, text: email.text, html: email.html });
+        const info = await transport.sendMail({
+          from, to, replyTo: email.replyTo, subject: email.subject, text: email.text, html: email.html, attachments: email.attachments,
+        });
         // What the mail server answered, so the terminal shows whether the email really left.
         const refused = (info.rejected ?? []).map(String);
         if (refused.length) {

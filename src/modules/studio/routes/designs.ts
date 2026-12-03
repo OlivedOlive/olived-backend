@@ -1,4 +1,6 @@
-import { Router } from "express";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import express, { Router } from "express";
 import { z } from "zod";
 import { authOf, requireAdmin, requireAuth, requireReviewer } from "../auth/session.js";
 import type { Db } from "../db.js";
@@ -8,7 +10,8 @@ import { handlers } from "../jobs/handlers.js";
 import { runNextJob } from "../jobs/queue.js";
 import { addAdminOverviewRoutes } from "./admin-overview.js";
 import { listMessages, messageSchema, postMessage } from "./notifications.js";
-import { onDecision, onDesignSubmitted } from "../notifications.js";
+import { onDecision, onDesignSubmitted, previewPath, type MailContext } from "../notifications.js";
+import { matchesType } from "./assets.js";
 import type { Config } from "../../../config.js";
 import type { Mailer } from "../../enquiries/mailer.js";
 import { HttpError } from "../errors.js";
@@ -85,6 +88,23 @@ export function designRoutes(db: Db, config?: Config, mailer?: Mailer) {
     res.json({ results: evaluateChecks(content, rulesSchema.parse(ruleSet.rules), contextFor(design.template)) });
   });
 
+  /**
+   * A JPEG of the flat label of the latest version, drawn by the page just before it submits, so the
+   * email to OLIVED can show it. Optional: without it the email has no picture.
+   */
+  router.post("/:id/preview", express.raw({ type: "image/jpeg", limit: "2mb" }), async (req, res) => {
+    if (!config) throw new HttpError(503, "Previews are not set up on this server.");
+    const data = req.body as unknown;
+    if (!Buffer.isBuffer(data) || !data.length || !matchesType("image/jpeg", data)) throw new HttpError(400, "Send the label as a JPEG picture.");
+    const design = await designsFor(db, authOf(req).organization.id).find(req.params.id);
+    const version = await db.designVersion.findFirst({ where: { designId: design.id }, orderBy: { number: "desc" }, select: { id: true } });
+    if (!version) throw new HttpError(409, "Save the design first.");
+    const file = previewPath(config, version.id);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, data);
+    res.status(201).json({ success: true });
+  });
+
   router.post("/:id/submit", async (req, res) => {
     const { organization, user } = authOf(req);
     const design = await designsFor(db, organization.id).submit(req.params.id, user.id);
@@ -104,14 +124,14 @@ export function designRoutes(db: Db, config?: Config, mailer?: Mailer) {
     const { organization, user } = authOf(req);
     const design = await designsFor(db, organization.id).find(req.params.id);
     const { body } = messageSchema.parse(req.body);
-    res.status(201).json({ message: await postMessage(db, design.id, { id: user.id, name: user.name }, false, body) });
+    res.status(201).json({ message: await postMessage(db, design.id, user, false, body, { mailer, config }) });
   });
 
   return router;
 }
 
 /** The OLIVED side of a design's conversation, for reviewers and admins. */
-function addStaffMessageRoutes(router: Router) {
+function addStaffMessageRoutes(router: Router, mail: MailContext) {
   return (db: Db) => {
     router.get("/designs/:id/messages", async (req, res) => {
       res.json({ messages: await listMessages(db, req.params.id) });
@@ -119,12 +139,13 @@ function addStaffMessageRoutes(router: Router) {
     router.post("/designs/:id/messages", async (req, res) => {
       const { user } = authOf(req);
       const { body } = messageSchema.parse(req.body);
-      res.status(201).json({ message: await postMessage(db, req.params.id, { id: user.id, name: user.name }, true, body) });
+      res.status(201).json({ message: await postMessage(db, req.params.id, user, true, body, mail) });
     });
   };
 }
 
-export function reviewRoutes(db: Db) {
+export function reviewRoutes(db: Db, config?: Config, mailer?: Mailer) {
+  const mail: MailContext = { mailer, config };
   const router = Router();
   router.use(requireReviewer);
 
@@ -136,15 +157,16 @@ export function reviewRoutes(db: Db) {
     const { decision, comment, versionId } = decisionSchema.parse(req.body);
     await reviewQueue(db).decide(req.params.id, decision, comment, authOf(req).user.id, versionId);
     logger.info(`[studio] Review: ${req.params.id} ${decision} by ${authOf(req).user.email}`);
-    await onDecision(db, req.params.id, decision, comment, authOf(req).user.id);
+    await onDecision(db, req.params.id, decision, comment, authOf(req).user.id, mail);
     res.json({ success: true });
   });
-  addStaffMessageRoutes(router)(db);
+  addStaffMessageRoutes(router, mail)(db);
 
   return router;
 }
 
-export function adminRoutes(db: Db) {
+export function adminRoutes(db: Db, config?: Config, mailer?: Mailer) {
+  const mail: MailContext = { mailer, config };
   const router = Router();
   router.use(requireAdmin);
   addAdminOverviewRoutes(router, db);
@@ -233,9 +255,9 @@ export function adminRoutes(db: Db) {
     const { user } = authOf(req);
     await reviewQueue(db).decide(req.params.id, decision, comment, user.id, versionId);
     logger.info(`[studio] Admin review: ${req.params.id} ${decision} by ${user.email}`);
-    await onDecision(db, req.params.id, decision, comment, user.id);
+    await onDecision(db, req.params.id, decision, comment, user.id, mail);
     res.json({ success: true });
   });
-  addStaffMessageRoutes(router)(db);
+  addStaffMessageRoutes(router, mail)(db);
   return router;
 }

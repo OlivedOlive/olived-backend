@@ -9,6 +9,8 @@ import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
 import { adminRoutes, designRoutes, reviewRoutes } from "./routes/designs.js";
 import { notificationRoutes } from "./routes/notifications.js";
+import { profileRoutes } from "./routes/profile.js";
+import { supportRoutes } from "./routes/support.js";
 import type { Mailer } from "../enquiries/mailer.js";
 
 /**
@@ -56,6 +58,8 @@ export function studioRoutes(config: Config, db: Db, mailer?: Mailer) {
   router.use(rejectOtherOrigins(allowedOrigins(config).map((o) => new URL(o).origin)));
   // Images are uploaded as raw bytes, so they are routed before the JSON parser.
   router.use("/assets", loadAuth(db, config), limitChangesPerUser(), assetRoutes(db, config));
+  // Profile pictures too; the JSON parts of the profile are under /auth.
+  router.use("/profile", loadAuth(db, config), limitChangesPerUser(), profileRoutes(db, config));
   router.use(express.json({ limit: "200kb" }));
   router.use(loadAuth(db, config));
   router.use(limitChangesPerUser());
@@ -64,8 +68,9 @@ export function studioRoutes(config: Config, db: Db, mailer?: Mailer) {
   router.use("/catalog", catalogRoutes(db));
   router.use("/designs", designRoutes(db, config, mailer));
   router.use("/notifications", notificationRoutes(db));
-  router.use("/review", reviewRoutes(db));
-  router.use("/admin", adminRoutes(db));
+  router.use("/support", supportRoutes(db, config, mailer));
+  router.use("/review", reviewRoutes(db, config, mailer));
+  router.use("/admin", adminRoutes(db, config, mailer));
 
   router.use((_req, res) => {
     res.status(404).json({ error: "Not found." });

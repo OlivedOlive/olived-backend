@@ -6,7 +6,7 @@ import { newResetCode, RESET_CODE_MINUTES, RESET_MAX_ATTEMPTS, resetCodeEmail } 
 import type { Mailer } from "../../enquiries/mailer.js";
 import { allowedOrigins } from "../../../config.js";
 import { weakPasswordReason } from "../auth/password-policy.js";
-import { authOf, clearSessionCookie, requireAuth, startSession } from "../auth/session.js";
+import { authOf, avatarUrl, clearSessionCookie, requireAuth, startSession } from "../auth/session.js";
 import type { Config } from "../../../config.js";
 import type { Db } from "../db.js";
 import { HttpError, isUniqueViolation } from "../errors.js";
@@ -26,7 +26,59 @@ const registerSchema = z
     if (reason) ctx.addIssue({ code: "custom", path: ["password"], message: reason });
   });
 
-const loginSchema = z.object({ email, password: z.string().max(200) });
+/** Lower case, 3 to 30 characters: letters, digits, and . _ - inside. Never an @, so it cannot look like an email. */
+const username = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(3, "Use at least 3 characters")
+  .max(30, "Use 30 characters at most")
+  .regex(/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/, "Use letters, digits, and . _ - (not at the start or end)");
+
+/** Optional text: empty means "not given". */
+const optional = (max: number) =>
+  z.string().trim().max(max, `Use ${max} characters at most`).nullish().transform((v) => v || null);
+
+/** Logs in with an email or a username (`login`); `email` is still accepted from older pages. */
+const loginSchema = z
+  .object({ login: z.string().trim().max(254).optional(), email: z.string().trim().max(254).optional(), password: z.string().max(200) })
+  .transform(({ login, email: e, password }) => ({ login: (login || e || "").toLowerCase(), password }))
+  .refine((v) => v.login.length > 0, { path: ["login"], message: "Enter your email or username" });
+
+const profileSchema = z.object({
+  name: z.string().trim().min(1, "Enter your name").max(120),
+  username: z.union([z.literal(""), username]).nullish().transform((v) => v || null),
+});
+
+export const BUSINESS_TYPES = ["IMPORTER", "DISTRIBUTOR", "RETAILER", "BRAND_OWNER", "FOOD_SERVICE", "OTHER"] as const;
+const companySchema = z.object({
+  name: z.string().trim().min(1, "Enter the company name").max(160),
+  legalName: optional(200),
+  businessType: z.union([z.literal(""), z.enum(BUSINESS_TYPES)]).nullish().transform((v) => v || null),
+  taxId: optional(60),
+  address: optional(500),
+  city: optional(120),
+  postalCode: optional(20),
+  country: z
+    .union([z.literal(""), z.string().trim().toUpperCase().regex(/^[A-Z]{2}$/, "Pick a country")])
+    .nullish()
+    .transform((v) => v || null),
+  phone: optional(40).refine((v) => !v || /^[+()\d\s.-]{5,40}$/.test(v), "Enter a phone number, e.g. +216 71 000 000"),
+  website: optional(200).refine((v) => !v || /^(https?:\/\/)?[^\s/]+\.[^\s]+$/i.test(v), "Enter a web address, e.g. www.company.com"),
+});
+
+type Company = {
+  id: string; name: string; legalName: string | null; businessType: string | null; taxId: string | null; address: string | null;
+  city: string | null; postalCode: string | null; country: string | null; phone: string | null; website: string | null;
+};
+const companyView = (o: Company) => ({
+  id: o.id, name: o.name, legalName: o.legalName, businessType: o.businessType, taxId: o.taxId, address: o.address,
+  city: o.city, postalCode: o.postalCode, country: o.country, phone: o.phone, website: o.website,
+});
+
+/** The user a login name points to: an email has an @, a username never does. */
+const findByLogin = (db: Db, login: string) =>
+  login.includes("@") ? db.user.findUnique({ where: { email: login } }) : db.user.findUnique({ where: { username: login } });
 const forgotSchema = z.object({ email });
 const newPassword = z.string().min(10, "Use at least 10 characters").max(200);
 const resetSchema = z.object({
@@ -62,9 +114,15 @@ export function authRoutes(db: Db, config: Config, mailer?: Mailer) {
     ...common,
     limit: config.LOGIN_MAX_FAILURES,
     skipSuccessfulRequests: true,
-    keyGenerator: (req) => `account:${String(req.body?.email ?? "").trim().toLowerCase()}`,
+    // Keyed on the account's email, so switching between email and username gives no extra tries.
+    keyGenerator: async (req) => {
+      const login = String(req.body?.login || req.body?.email || "").trim().toLowerCase();
+      if (!login || login.includes("@")) return `account:${login}`;
+      const user = await db.user.findUnique({ where: { username: login }, select: { email: true } }).catch(() => null);
+      return `account:${user?.email ?? login}`;
+    },
     handler: (req, res, _next, options) => {
-      logger.warn(`[studio] Login locked for 15 minutes after repeated wrong passwords: ${String(req.body?.email ?? "")}`);
+      logger.warn(`[studio] Login locked for 15 minutes after repeated wrong passwords: ${String(req.body?.login || req.body?.email || "")}`);
       res.status(options.statusCode).json({
         error: "Too many wrong passwords for this account. Please wait 15 minutes and try again.",
       });
@@ -97,11 +155,11 @@ export function authRoutes(db: Db, config: Config, mailer?: Mailer) {
 
   router.post("/login", loginIpLimiter, accountLimiter, async (req, res) => {
     const input = loginSchema.parse(req.body);
-    const user = await db.user.findUnique({ where: { email: input.email } });
+    const user = await findByLogin(db, input.login);
     const valid = await verifyPassword(input.password, user?.passwordHash ?? DUMMY_HASH);
     if (!user || !valid) {
-      logger.warn(`[studio] Failed login: ${input.email}`);
-      throw new HttpError(401, "Wrong email or password.");
+      logger.warn(`[studio] Failed login: ${input.login}`);
+      throw new HttpError(401, "Wrong email, username or password.");
     }
     await startSession(db, config, res, user.id);
     logger.info(`[studio] Logged in: ${user.email}`);
@@ -195,9 +253,40 @@ export function authRoutes(db: Db, config: Config, mailer?: Mailer) {
     res.json({ success: true });
   });
 
-  router.get("/me", requireAuth, (req, res) => {
+  router.get("/me", requireAuth, async (req, res) => {
     const { user, organization, role } = authOf(req);
-    res.json({ user, organization, role });
+    const company = await db.organization.findUniqueOrThrow({ where: { id: organization.id } });
+    res.json({ user, organization: companyView(company), role });
+  });
+
+  /** The signed-in user's own name and username. */
+  router.post("/profile", requireAuth, async (req, res) => {
+    const input = profileSchema.parse(req.body);
+    const { user } = authOf(req);
+    try {
+      const saved = await db.user.update({ where: { id: user.id }, data: { name: input.name, username: input.username } });
+      await db.auditLog.create({
+        data: { userId: user.id, action: "user.profile_updated", entityType: "user", entityId: user.id, details: { name: input.name, username: input.username } },
+      });
+      logger.info(`[studio] Profile updated: ${user.email}`);
+      res.json({ user: { id: saved.id, email: saved.email, name: saved.name, username: saved.username, avatarUrl: avatarUrl(saved) } });
+    } catch (err) {
+      if (isUniqueViolation(err)) throw new HttpError(409, "Please check the highlighted fields.", { username: "This username is taken. Try another one." });
+      throw err;
+    }
+  });
+
+  /** The company's business details. Only its admin (or an OLIVED admin) can change them. */
+  router.post("/company", requireAuth, async (req, res) => {
+    const { user, organization, role } = authOf(req);
+    if (role !== "CLIENT_ADMIN" && role !== "OLIVED_ADMIN") throw new HttpError(403, "Only your company's admin can change these details.");
+    const input = companySchema.parse(req.body);
+    const saved = await db.organization.update({ where: { id: organization.id }, data: input });
+    await db.auditLog.create({
+      data: { organizationId: organization.id, userId: user.id, action: "organization.updated", entityType: "organization", entityId: organization.id, details: input },
+    });
+    logger.info(`[studio] Company details updated: ${saved.name} by ${user.email}`);
+    res.json({ organization: companyView(saved) });
   });
 
   return router;
