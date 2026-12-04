@@ -308,14 +308,21 @@ describe.skipIf(!url)("API with MySQL", () => {
   it("sends a design back when it fails the market checks", async () => {
     const agent = await signUp("fail@example.com");
     const { body } = await newDesign(agent);
-    await agent.post(`/api/studio/designs/${body.design.id}/submit`).expect(200);
-    expect(await runNextJob(db, handlers)).toBe(true);
+    const emailsBefore = sentEmails.length;
+    // The check runs at once: the answer already shows the design sent back, and no job is left.
+    const submitted = await agent.post(`/api/studio/designs/${body.design.id}/submit`).expect(200);
+    expect(submitted.body.design.status).toBe("CHANGES_REQUESTED");
+    expect(await runNextJob(db, handlers)).toBe(false);
 
     const { design } = (await agent.get(`/api/studio/designs/${body.design.id}`).expect(200)).body;
     expect(design.status).toBe("CHANGES_REQUESTED");
     expect(design.versions[0].validationResults[0].issues).toEqual([
-      { field: "brandName", message: "Brand name is required for this market." },
+      { field: "brandName", message: "Brand name is required for this market.", say: { id: "required" } },
     ]);
+    // The company is told in the Studio; the OLIVED team is not asked to review it.
+    const { notifications } = (await agent.get("/api/studio/notifications").expect(200)).body;
+    expect(notifications[0]).toMatchObject({ type: "design.check_failed", link: `/studio/designs/${body.design.id}?step=review` });
+    expect(sentEmails.length).toBe(emailsBefore);
   });
 
   it("runs the whole flow from draft to approval", async () => {
@@ -348,11 +355,8 @@ describe.skipIf(!url)("API with MySQL", () => {
     const reviewer = client();
     await reviewer.post("/api/studio/auth/login").send({ email: "reviewer@example.com", password: "long enough password" }).expect(200);
 
-    // Not reviewable until the checks have passed.
-    expect((await reviewer.get("/api/studio/review/designs").expect(200)).body.designs).toEqual([]);
-    await reviewer.post(`/api/studio/review/designs/${id}/decision`).send({ decision: "APPROVED" }).expect(409);
-
-    await runNextJob(db, handlers);
+    // The market check ran when the design was submitted, so it is ready for review.
+    expect(await runNextJob(db, handlers)).toBe(false);
     const queue = (await reviewer.get("/api/studio/review/designs").expect(200)).body.designs;
     expect(queue.map((d: { id: string }) => d.id)).toEqual([id]);
 
@@ -476,8 +480,8 @@ describe.skipIf(!url)("API with MySQL", () => {
 
     const pending = (await admin.get("/api/studio/admin/designs").expect(200)).body.designs;
     const version = pending.find((design: { id: string }) => design.id === id).versions[0];
-    expect(version.validationResults).toEqual([]);
-    await admin.post(path).send({ decision: "APPROVED", versionId: version.id }).expect(409);
+    // Checked when it was submitted; the dashboard's button reports the stored result.
+    expect(version.validationResults[0].passed).toBe(true);
     await admin.post(validatePath).send({ versionId: "outdated" }).expect(409);
     await admin.post(validatePath).send({ versionId: version.id }).expect(200, { passed: true });
     await admin.post(path).send({ decision: "APPROVED", versionId: "old-version" }).expect(409);
@@ -552,7 +556,7 @@ describe.skipIf(!url)("API with MySQL", () => {
     const stranger = await signUp("notify-stranger@example.com");
     const { body } = await newDesign(buyer);
     const id = body.design.id;
-    await buyer.post(`/api/studio/designs/${id}/versions`).send({ content: { fields: { ...sales, barcode: "6191234567897" }, colors } }).expect(201);
+    await buyer.post(`/api/studio/designs/${id}/versions`).send({ content: { fields: { ...sales, brandName: "Zeta", barcode: "6191234567897" }, colors } }).expect(201);
     // The page sends the flat label just before submitting; the sender has a username and a picture.
     const jpeg = Buffer.from("ffd8ffe000104a46494600", "hex");
     await stranger.post(`/api/studio/designs/${id}/preview`).set("Content-Type", "image/jpeg").send(jpeg).expect(404);
@@ -695,5 +699,154 @@ describe.skipIf(!url)("API with MySQL", () => {
     const failed = await db.job.findUniqueOrThrow({ where: { id: job.id } });
     expect(failed.status).toBe("FAILED");
     expect(failed.lastError).toContain("No handler");
+  });
+
+  it("autosaves into the latest unsent version, and keeps every sent version as it was", async () => {
+    const agent = await signUp("autosave@example.com");
+    const { body } = await newDesign(agent, { brandName: "Zeta" });
+    const id = body.design.id;
+    const save = (brandName: string, autosave?: boolean) =>
+      agent.post(`/api/studio/designs/${id}/versions`).send({ content: { fields: { ...sales, brandName }, colors }, autosave }).expect(201);
+
+    // Version 1 is this person's and unsent, so autosaves update it.
+    expect((await save("Zeta 1", true)).body.version.number).toBe(1);
+    expect((await save("Zeta 2", true)).body.version.number).toBe(1);
+    // A manual save starts a new version; the next autosave updates that one.
+    expect((await save("Zeta 3")).body.version.number).toBe(2);
+    expect((await save("Zeta 4", true)).body.version.number).toBe(2);
+    const latest = (await agent.get(`/api/studio/designs/${id}`).expect(200)).body.design.versions[0];
+    expect(latest.content.fields.brandName).toBe("Zeta 4");
+
+    // Once checked, a version is never changed: sent back, the next autosave makes a new one.
+    await agent.post(`/api/studio/designs/${id}/versions`).send({ content: { fields: {}, colors } }).expect(201);
+    await agent.post(`/api/studio/designs/${id}/submit`).expect(200);
+    const after = (await save("Zeta 5", true)).body.version.number;
+    expect(after).toBe(4);
+    expect((await db.designVersion.findFirstOrThrow({ where: { designId: id, number: 3 } })).content).toEqual({ fields: {}, colors });
+  });
+
+  it("lets a company delete its drafts and copy any of its designs", async () => {
+    const owner = await signUp("copy-owner@example.com");
+    const stranger = await signUp("copy-stranger@example.com");
+    const { body } = await newDesign(owner, { brandName: "Zeta" });
+    const id = body.design.id;
+
+    // A copy is a new draft with the latest content, on the same packaging and market.
+    await stranger.post(`/api/studio/designs/${id}/copy`).send({}).expect(404);
+    const copied = (await owner.post(`/api/studio/designs/${id}/copy`).send({}).expect(201)).body.design;
+    expect(copied).toMatchObject({ name: "Spring (copy)", status: "DRAFT", templateId, marketId });
+    const copy = (await owner.get(`/api/studio/designs/${copied.id}`).expect(200)).body.design;
+    expect(copy.versions[0].content.fields.brandName).toBe("Zeta");
+    const named = (await owner.post(`/api/studio/designs/${id}/copy`).send({ name: "Spring 1 L" }).expect(201)).body.design;
+    expect(named.name).toBe("Spring 1 L");
+
+    // Drafts can be deleted, by their company only; a design waiting for review cannot.
+    await stranger.post(`/api/studio/designs/${copied.id}/delete`).expect(404);
+    await owner.post(`/api/studio/designs/${copied.id}/delete`).expect(200);
+    await owner.get(`/api/studio/designs/${copied.id}`).expect(404);
+    await owner.post(`/api/studio/designs/${id}/submit`).expect(200);
+    await owner.post(`/api/studio/designs/${id}/delete`).expect(409);
+    // A submitted design can still be copied, to start the next one.
+    await owner.post(`/api/studio/designs/${id}/copy`).send({}).expect(201);
+    expect(await db.auditLog.count({ where: { action: "design.deleted", entityId: copied.id } })).toBe(1);
+  });
+
+  it("lets a company's admin invite colleagues, change their role and remove them", async () => {
+    const boss = await signUp("team-boss@example.com");
+    const other = await signUp("team-other@example.com");
+    const before = sentEmails.length;
+
+    await other.post("/api/studio/team/invitations").send({ email: "team-boss@example.com" }).expect(409);
+    const invited = await boss.post("/api/studio/team/invitations").send({ email: "New.Person@Example.com" }).expect(201);
+    expect(invited.body.emailed).toBe(true);
+    expect(invited.body.link).toBeUndefined();
+    expect(sentEmails.length).toBe(before + 1);
+    const email = sentEmails.at(-1)!;
+    expect(email.to).toBe("new.person@example.com");
+    const token = /\/studio\/join\?token=([\w-]+)/.exec(email.text)?.[1];
+    expect(token).toBeTruthy();
+    // Only a hash of the token is stored.
+    expect(JSON.stringify(await db.invitation.findMany())).not.toContain(token!);
+
+    const team = (await boss.get("/api/studio/team").expect(200)).body;
+    expect(team.canManage).toBe(true);
+    expect(team.members.map((m: { email: string; role: string }) => [m.email, m.role])).toEqual([["team-boss@example.com", "CLIENT_ADMIN"]]);
+    expect(team.invitations.map((i: { email: string }) => i.email)).toEqual(["new.person@example.com"]);
+
+    // The link shows the company, then makes the account and logs in, once.
+    const guest = client();
+    await guest.post("/api/studio/invitations/open").send({ token: "x".repeat(43) }).expect(404);
+    const opened = (await guest.post("/api/studio/invitations/open").send({ token }).expect(200)).body;
+    expect(opened).toMatchObject({ email: "new.person@example.com", company: "Company team-boss@example.com", role: "CLIENT_MEMBER", existingAccount: false });
+    await guest.post("/api/studio/invitations/accept").send({ token, name: "", password: "short" }).expect(400);
+    await guest.post("/api/studio/invitations/accept").send({ token, name: "Nora", password: "long enough password" }).expect(201);
+    await client().post("/api/studio/invitations/accept").send({ token, name: "Nora", password: "long enough password" }).expect(404);
+    const me = (await guest.get("/api/studio/auth/me").expect(200)).body;
+    expect(me).toMatchObject({ role: "CLIENT_MEMBER", organization: { name: "Company team-boss@example.com" } });
+
+    // Members see the team but cannot manage it; they share the company's designs.
+    const seen = (await guest.get("/api/studio/team").expect(200)).body;
+    expect(seen).toMatchObject({ canManage: false, invitations: [] });
+    await guest.post("/api/studio/team/invitations").send({ email: "x@example.com" }).expect(403);
+    const { body } = await newDesign(boss);
+    await guest.get(`/api/studio/designs/${body.design.id}`).expect(200);
+
+    const nora = seen.members.find((m: { email: string }) => m.email === "new.person@example.com").id;
+    const bossId = seen.members.find((m: { email: string }) => m.email === "team-boss@example.com").id;
+    await boss.post(`/api/studio/team/members/${bossId}/role`).send({ role: "CLIENT_MEMBER" }).expect(409);
+    await other.post(`/api/studio/team/members/${nora}/role`).send({ role: "CLIENT_ADMIN" }).expect(404);
+    await boss.post(`/api/studio/team/members/${nora}/role`).send({ role: "CLIENT_ADMIN" }).expect(200);
+    expect((await guest.get("/api/studio/auth/me").expect(200)).body.role).toBe("CLIENT_ADMIN");
+    await boss.post(`/api/studio/team/members/${nora}/role`).send({ role: "CLIENT_MEMBER" }).expect(200);
+
+    // Removed: the logins end, logging in again is refused, and a new invitation brings them back.
+    await boss.post(`/api/studio/team/members/${bossId}/remove`).expect(409);
+    await boss.post(`/api/studio/team/members/${nora}/remove`).expect(200);
+    await guest.get("/api/studio/auth/me").expect(401);
+    await client().post("/api/studio/auth/login").send({ login: "new.person@example.com", password: "long enough password" }).expect(403);
+    await boss.post("/api/studio/team/invitations").send({ email: "new.person@example.com" }).expect(201);
+    const again = /\/studio\/join\?token=([\w-]+)/.exec(sentEmails.at(-1)!.text)?.[1];
+    const back = client();
+    expect((await back.post("/api/studio/invitations/open").send({ token: again }).expect(200)).body.existingAccount).toBe(true);
+    await back.post("/api/studio/invitations/accept").send({ token: again, password: "wrong password!!" }).expect(400);
+    await back.post("/api/studio/invitations/accept").send({ token: again, password: "long enough password" }).expect(201);
+    await back.get("/api/studio/auth/me").expect(200);
+
+    // An invitation can be cancelled before it is used.
+    const pending = (await boss.post("/api/studio/team/invitations").send({ email: "later@example.com", role: "CLIENT_ADMIN" }).expect(201)).body.invitation;
+    await other.post(`/api/studio/team/invitations/${pending.id}/delete`).expect(404);
+    await boss.post(`/api/studio/team/invitations/${pending.id}/delete`).expect(200);
+    expect((await boss.get("/api/studio/team").expect(200)).body.invitations).toEqual([]);
+  });
+
+  it("keeps website enquiries in the database for OLIVED admins", async () => {
+    const { createDbStore } = await import("../../src/modules/enquiries/storage.js");
+    const fallback: string[] = [];
+    const store = createDbStore(db, { save: async (e) => { fallback.push(e.id); } });
+    await db.enquiry.deleteMany();
+    const enquiry = {
+      id: "6f1c2b9e-0000-4000-8000-000000000001", receivedAt: new Date().toISOString(), source: "contact" as const,
+      fullName: "Ana Buyer", company: "Fine Foods", email: "ana@example.com", phone: "", country: "Germany",
+      interests: ["packaged" as const], volume: "", oilCategory: "", organicPreference: "", format: "", targetSpec: "", message: "Prices for 1 L tins?",
+    };
+    await store.save(enquiry);
+    await store.markMailed!(enquiry.id);
+    expect(fallback).toEqual([]);
+    expect(await db.enquiry.findUniqueOrThrow({ where: { id: enquiry.id } })).toMatchObject({ company: "Fine Foods", mailed: true, handledAt: null });
+
+    const admin = client();
+    await admin.post("/api/studio/auth/login").send({ email: "dashboard-admin@example.com", password: "long enough password" }).expect(200);
+    const buyer = await signUp("enquiry-buyer@example.com");
+    await buyer.get("/api/studio/admin/enquiries").expect(403);
+    const open = (await admin.get("/api/studio/admin/enquiries").expect(200)).body;
+    expect(open).toMatchObject({ total: 1, open: 1 });
+    expect(open.enquiries[0]).toMatchObject({ id: enquiry.id, fullName: "Ana Buyer" });
+    expect(open.enquiries[0].ip).toBeUndefined();
+    expect((await admin.get("/api/studio/admin/enquiries?q=nothing-like-this").expect(200)).body.total).toBe(0);
+
+    await admin.post(`/api/studio/admin/enquiries/${enquiry.id}/handled`).send({ handled: true }).expect(200);
+    expect((await admin.get("/api/studio/admin/enquiries").expect(200)).body).toMatchObject({ total: 0, open: 0 });
+    expect((await admin.get("/api/studio/admin/enquiries?state=handled").expect(200)).body.total).toBe(1);
+    await admin.post("/api/studio/admin/enquiries/missing/handled").send({ handled: true }).expect(404);
   });
 });

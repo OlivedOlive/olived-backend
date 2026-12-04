@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { checkDesign, contextFor, designContentSchema, passes, rulesSchema } from "../designs/validate.js";
 import type { JobHandler } from "./queue.js";
+import { onCheckFailed } from "../notifications.js";
 import { logger } from "../../../shared/logger.js";
 
 const validatePayload = z.object({ versionId: z.string() });
@@ -28,15 +29,16 @@ const validateDesign: JobHandler = async (payload, db) => {
     `[worker] Market check for design ${version.designId}: ${passed ? "passed" : `${issues.length} problem(s): ${issues.map((i) => i.field).join(", ")}`}`,
   );
 
-  await db.$transaction(async (tx) => {
+  const sentBack = await db.$transaction(async (tx) => {
     await tx.validationResult.create({ data: { versionId, ruleSetId: ruleSet.id, passed, issues } });
-    if (!passed) {
-      await tx.design.updateMany({
-        where: { id: version.designId, status: "SUBMITTED" },
-        data: { status: "CHANGES_REQUESTED" },
-      });
-    }
+    if (passed) return false;
+    const { count } = await tx.design.updateMany({
+      where: { id: version.designId, status: "SUBMITTED" },
+      data: { status: "CHANGES_REQUESTED" },
+    });
+    return count > 0;
   });
+  if (sentBack) await onCheckFailed(db, version.designId, issues.filter((i) => i.severity !== "warning").length || issues.length);
 };
 
 export const handlers = { "design.validate": validateDesign };

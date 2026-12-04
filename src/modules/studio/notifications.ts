@@ -287,3 +287,19 @@ export async function onMessage(db: Db, designId: string, author: { id: string; 
     });
   }
 }
+
+/** The market check sent a submitted design back: the client's company is told in the Studio. */
+export async function onCheckFailed(db: Db, designId: string, problems: number) {
+  const design = await db.design
+    .findUnique({ where: { id: designId }, select: { id: true, name: true, organizationId: true } })
+    .catch(() => null);
+  if (!design) return;
+  const people = await clientPeople(db, design.organizationId).catch(() => []);
+  await safely("notify the client of a failed market check", async () => {
+    await write(db, people.map((p) => ({ userId: p.id, link: `/studio/designs/${designId}?step=review` })), {
+      type: "design.check_failed", designId,
+      title: `Changes needed: ${design.name}`,
+      body: `The market check found ${problems} problem${problems === 1 ? "" : "s"}. Open the design to see what to fix, then send it again.`,
+    });
+  });
+}

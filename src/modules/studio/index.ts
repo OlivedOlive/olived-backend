@@ -11,6 +11,7 @@ import { adminRoutes, designRoutes, reviewRoutes } from "./routes/designs.js";
 import { notificationRoutes } from "./routes/notifications.js";
 import { profileRoutes } from "./routes/profile.js";
 import { supportRoutes } from "./routes/support.js";
+import { invitationRoutes, teamRoutes } from "./routes/team.js";
 import type { Mailer } from "../enquiries/mailer.js";
 
 /**
@@ -69,6 +70,8 @@ export function studioRoutes(config: Config, db: Db, mailer?: Mailer) {
   router.use("/designs", designRoutes(db, config, mailer));
   router.use("/notifications", notificationRoutes(db));
   router.use("/support", supportRoutes(db, config, mailer));
+  router.use("/team", teamRoutes(db, config, mailer));
+  router.use("/invitations", invitationRoutes(db, config));
   router.use("/review", reviewRoutes(db, config, mailer));
   router.use("/admin", adminRoutes(db, config, mailer));
 

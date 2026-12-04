@@ -1,0 +1,41 @@
+# Production layout of the backend: the API and the worker, from the same image, sharing one data volume.
+# The MySQL database is outside (DATABASE_URL in .env). Start with: docker compose up -d --build
+#
+# The worker must run: it re-runs market checks that could not run at once, retries failed ones, and
+# removes expired logins. Without it the Studio still works, but nothing is retried.
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      STUDIO_FILES_DIR: /app/data/studio-files
+    # Applies new database migrations before starting, so a deploy never runs new code on an old schema.
+    command: ["sh", "-c", "npx prisma migrate deploy && node dist/server.js"]
+    ports:
+      - "4000:4000"
+    volumes:
+      - olived-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      STUDIO_FILES_DIR: /app/data/studio-files
+    command: ["node", "dist/worker.js"]
+    volumes:
+      - olived-data:/app/data
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  olived-data:

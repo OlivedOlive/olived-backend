@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import express, { Router } from "express";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import { designsFor, reviewQueue } from "../designs/repository.js";
 import { contextFor, designContentSchema, evaluateChecks, rulesSchema } from "../designs/validate.js";
 import { handlers } from "../jobs/handlers.js";
 import { runNextJob } from "../jobs/queue.js";
+import { addAdminEnquiryRoutes } from "./admin-enquiries.js";
 import { addAdminOverviewRoutes } from "./admin-overview.js";
 import { listMessages, messageSchema, postMessage } from "./notifications.js";
 import { onDecision, onDesignSubmitted, previewPath, type MailContext } from "../notifications.js";
@@ -26,6 +27,9 @@ const createSchema = z.object({
 });
 
 const versionSchema = z.object({ content: designContentSchema });
+const saveSchema = versionSchema.extend({ autosave: z.boolean().optional() });
+
+const copySchema = z.object({ name: z.string().trim().max(160).optional().transform((v) => v || undefined) });
 
 const decisionSchema = z.object({
   decision: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
@@ -73,9 +77,9 @@ export function designRoutes(db: Db, config?: Config, mailer?: Mailer) {
 
   router.post("/:id/versions", async (req, res) => {
     const { organization, user } = authOf(req);
-    const { content } = versionSchema.parse(req.body);
-    const version = await designsFor(db, organization.id).addVersion(req.params.id, content, user.id);
-    logger.info(`[studio] Design saved: ${req.params.id}, version ${version.number}, by ${user.email}`);
+    const { content, autosave } = saveSchema.parse(req.body);
+    const version = await designsFor(db, organization.id).addVersion(req.params.id, content, user.id, autosave);
+    if (!autosave) logger.info(`[studio] Design saved: ${req.params.id}, version ${version.number}, by ${user.email}`);
     res.status(201).json({ version });
   });
 
@@ -107,11 +111,38 @@ export function designRoutes(db: Db, config?: Config, mailer?: Mailer) {
 
   router.post("/:id/submit", async (req, res) => {
     const { organization, user } = authOf(req);
-    const design = await designsFor(db, organization.id).submit(req.params.id, user.id);
+    const designs = designsFor(db, organization.id);
+    let design = await designs.submit(req.params.id, user.id);
     logger.info(`[studio] Design submitted for review: ${req.params.id} by ${user.email}`);
-    // The OLIVED team hears about it in the Studio and by email; neither can fail the submission.
-    if (config) await onDesignSubmitted(db, mailer, config, design.id, { id: user.id, name: user.name, email: user.email });
+    // The market check runs now, so the answer does not wait for the worker. If it cannot run here,
+    // the job stays queued and the worker runs it.
+    const versionId = design.versions[0]?.id;
+    if (versionId) {
+      await runNextJob(db, handlers, versionId).catch((error) => logger.error("[studio] Market check could not run at once:", error));
+      design = await designs.find(design.id);
+    }
+    // The OLIVED team hears about it in the Studio and by email, unless the check already sent it back.
+    // Neither can fail the submission.
+    if (config && design.status === "SUBMITTED") await onDesignSubmitted(db, mailer, config, design.id, { id: user.id, name: user.name, email: user.email });
     res.json({ design });
+  });
+
+  /** Deletes a draft, or a design sent back for changes. */
+  router.post("/:id/delete", async (req, res) => {
+    const { organization, user } = authOf(req);
+    const versions = await designsFor(db, organization.id).remove(req.params.id, user.id);
+    if (config) await Promise.all(versions.map((id) => unlink(previewPath(config, id)).catch(() => {})));
+    logger.info(`[studio] Design deleted: ${req.params.id} by ${user.email}, ${organization.name}`);
+    res.json({ success: true });
+  });
+
+  /** A new draft from the latest content of a design, for example for a second bottle of the same label. */
+  router.post("/:id/copy", async (req, res) => {
+    const { organization, user } = authOf(req);
+    const { name } = copySchema.parse(req.body ?? {});
+    const design = await designsFor(db, organization.id).copy(req.params.id, name, user.id);
+    logger.info(`[studio] Design copied: ${req.params.id} to "${design.name}" (${design.id}) by ${user.email}`);
+    res.status(201).json({ design });
   });
 
   /** The conversation with the OLIVED team about one of the company's designs. */
@@ -170,6 +201,7 @@ export function adminRoutes(db: Db, config?: Config, mailer?: Mailer) {
   const router = Router();
   router.use(requireAdmin);
   addAdminOverviewRoutes(router, db);
+  addAdminEnquiryRoutes(router, db);
   router.get("/designs", async (req, res) => {
     res.json(await reviewQueue(db).listForAdmin(adminDesignsSchema.parse(req.query)));
   });
