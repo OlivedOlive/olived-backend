@@ -76,6 +76,7 @@ export function enquiryRoutes({ config, store, mailer, log }: EnquiryDeps) {
     }
 
     const mailed = await mailer.sendEnquiry(enquiry);
+    if (mailed) await store.markMailed?.(enquiry.id);
     log.info(`[enquiries] ${enquiry.id} saved (source=${enquiry.source}, mailed=${mailed})`);
 
     res.status(201).json({ success: true, mailed, id: enquiry.id });

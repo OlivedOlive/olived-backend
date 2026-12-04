@@ -26,7 +26,7 @@ describe("market checks", () => {
     // The market's field plus the two sales-destination fields.
     expect(checkDesign({ fields: {}, colors }, rules)).toHaveLength(3);
     expect(checkDesign({ fields: { brandName: "   ", ...sales }, colors }, rules)).toEqual([
-      { field: "brandName", message: "Brand name is required for this market." },
+      { field: "brandName", message: "Brand name is required for this market.", say: { id: "required" } },
     ]);
   });
 
@@ -43,7 +43,7 @@ describe("market checks", () => {
 
   it("treats a [placeholder] value as missing, and names it", () => {
     expect(checkDesign({ fields: { brandName: "[Your brand]", ...sales }, colors }, rules)).toEqual([
-      { field: "brandName", message: "Brand name: replace [Your brand]." },
+      { field: "brandName", message: "Brand name: replace [Your brand].", say: { id: "placeholder", values: { placeholder: "[Your brand]" } } },
     ]);
   });
 });

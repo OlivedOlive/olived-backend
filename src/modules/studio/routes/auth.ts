@@ -161,6 +161,10 @@ export function authRoutes(db: Db, config: Config, mailer?: Mailer) {
       logger.warn(`[studio] Failed login: ${input.login}`);
       throw new HttpError(401, "Wrong email, username or password.");
     }
+    // Someone removed from their company keeps the login but has nothing to open.
+    if (!(await db.membership.count({ where: { userId: user.id } }))) {
+      throw new HttpError(403, "Your account is no longer part of a company. Ask your company's admin to invite you again.");
+    }
     await startSession(db, config, res, user.id);
     logger.info(`[studio] Logged in: ${user.email}`);
     res.json({ success: true });

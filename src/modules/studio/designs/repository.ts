@@ -5,6 +5,8 @@ import { enqueue } from "../jobs/queue.js";
 import type { DesignContent } from "./validate.js";
 
 const EDITABLE: DesignStatus[] = ["DRAFT", "CHANGES_REQUESTED"];
+/** An autosave updates the latest version while it is younger than this; after, it starts a new one. */
+const AUTOSAVE_WINDOW_MS = 30 * 60 * 1000;
 
 const latestVersion = {
   orderBy: { number: "desc" },
@@ -82,12 +84,24 @@ export function designsFor(db: Db, organizationId: string) {
       });
     },
 
-    async addVersion(id: string, content: DesignContent, userId: string) {
+    /**
+     * Saves the editor's content as a new version. An autosave instead updates the latest version when
+     * nobody has checked or reviewed it yet, it is the same person's, and it is recent: so typing does
+     * not pile up hundreds of versions, while every version that was sent stays exactly as it was sent.
+     */
+    async addVersion(id: string, content: DesignContent, userId: string, autosave = false) {
       await find(id);
       try {
         return await db.$transaction(async (tx) => {
           await lockEditable(tx, id, { updatedAt: new Date() });
-          const last = await tx.designVersion.findFirst({ where: { designId: id }, orderBy: { number: "desc" } });
+          const last = await tx.designVersion.findFirst({
+            where: { designId: id }, orderBy: { number: "desc" },
+            include: { _count: { select: { validationResults: true, approvals: true } } },
+          });
+          if (autosave && last && last.createdById === userId && !last._count.validationResults && !last._count.approvals
+            && Date.now() - last.createdAt.getTime() < AUTOSAVE_WINDOW_MS) {
+            return tx.designVersion.update({ where: { id: last.id }, data: { content } });
+          }
           return tx.designVersion.create({
             data: { designId: id, number: (last?.number ?? 0) + 1, content, createdById: userId },
           });
@@ -118,6 +132,55 @@ export function designsFor(db: Db, organizationId: string) {
         });
       });
       return find(id);
+    },
+
+    /**
+     * Deletes a design the company is still working on (a draft, or one sent back for changes), with
+     * its versions and conversation. Designs waiting for review or approved stay, as OLIVED works on them.
+     * Returns the ids of the deleted versions, so their preview files can be removed too.
+     */
+    async remove(id: string, userId: string) {
+      return db.$transaction(async (tx) => {
+        const design = await tx.design.findFirst({
+          where: { id, organizationId }, select: { id: true, name: true, status: true, versions: { select: { id: true } } },
+        });
+        if (!design) throw new HttpError(404, "Design not found.");
+        const { count } = await tx.design.deleteMany({ where: { id, organizationId, status: { in: EDITABLE } } });
+        if (count === 0) throw new HttpError(409, "Only drafts and designs sent back for changes can be deleted.");
+        await tx.auditLog.create({
+          data: { organizationId, userId, action: "design.deleted", entityType: "design", entityId: id, details: { name: design.name, status: design.status } },
+        });
+        return design.versions.map((v) => v.id);
+      });
+    },
+
+    /** A new draft with the latest content of a design, on the same packaging and market. Any status can be copied. */
+    async copy(id: string, name: string | undefined, userId: string) {
+      const source = await find(id);
+      const latest = source.versions[0];
+      const [template, ruleSet] = await Promise.all([
+        db.packagingTemplate.findFirst({ where: { id: source.templateId, active: true }, select: { id: true } }),
+        db.ruleSet.findFirst({ where: { marketId: source.marketId, status: "PUBLISHED", market: { active: true } }, select: { id: true } }),
+      ]);
+      if (!template) throw new HttpError(409, "This packaging is no longer available, so the design cannot be copied.");
+      if (!ruleSet) throw new HttpError(409, "This market is no longer available, so the design cannot be copied.");
+      const copyName = (name || `${source.name} (copy)`).slice(0, 160);
+      return db.$transaction(async (tx) => {
+        const design = await tx.design.create({
+          data: {
+            organizationId,
+            createdById: userId,
+            templateId: source.templateId,
+            marketId: source.marketId,
+            name: copyName,
+            versions: { create: { number: 1, content: (latest?.content ?? {}) as Prisma.InputJsonValue, createdById: userId } },
+          },
+        });
+        await tx.auditLog.create({
+          data: { organizationId, userId, action: "design.copied", entityType: "design", entityId: design.id, details: { from: id } },
+        });
+        return design;
+      });
     },
   };
 }

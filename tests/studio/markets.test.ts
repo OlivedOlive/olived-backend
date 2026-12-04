@@ -127,7 +127,7 @@ describe("check kinds", () => {
   it("still reads version 1 rule sets", () => {
     const v1 = rulesSchema.parse({ requiredFields: [{ key: "brandName", label: "Brand name" }] });
     expect(checkDesign({ fields: { ...sales }, colors }, v1)).toEqual([
-      { field: "brandName", message: "Brand name is required for this market." },
+      { field: "brandName", message: "Brand name is required for this market.", say: { id: "required" } },
     ]);
   });
 });

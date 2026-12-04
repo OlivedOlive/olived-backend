@@ -323,7 +323,8 @@ model Design {
   @@map("designs")
 }
 
-/// Versions are never edited, so an approval always points at exactly what was approved.
+/// A version is never edited once it has been checked or reviewed, so an approval always points at exactly
+/// what was approved. Only the editor's autosave updates the latest version before it is sent.
 model DesignVersion {
   id          String   @id @default(cuid())
   designId    String
@@ -494,4 +495,37 @@ model PasswordReset {
 
   @@index([userId, createdAt])
   @@map("password_resets")
+}
+
+// ---------- Website ----------
+
+/// A quote request from the website forms (home, contact, bulk). Read by OLIVED admins in the Studio.
+model Enquiry {
+  id                String    @id @db.VarChar(36)
+  /// home, contact or bulk
+  source            String    @db.VarChar(20)
+  fullName          String    @db.VarChar(120)
+  company           String    @db.VarChar(160)
+  email             String    @db.VarChar(254)
+  phone             String    @default("") @db.VarChar(40)
+  country           String    @db.VarChar(120)
+  /// bulk, packaged and/or distributor
+  interests         Json
+  volume            String    @default("") @db.VarChar(80)
+  oilCategory       String    @default("") @db.VarChar(80)
+  organicPreference String    @default("") @db.VarChar(40)
+  format            String    @default("") @db.VarChar(60)
+  targetSpec        String    @default("") @db.VarChar(300)
+  message           String    @db.Text
+  /// Only kept when STORE_IP is on.
+  ip                String?   @db.VarChar(64)
+  /// The email to the OLIVED inbox was handed to the mail server.
+  mailed            Boolean   @default(false)
+  /// Marked as answered by an OLIVED admin.
+  handledAt         DateTime?
+  receivedAt        DateTime  @default(now())
+
+  @@index([receivedAt])
+  @@index([handledAt, receivedAt])
+  @@map("enquiries")
 }

@@ -65,9 +65,14 @@ so set `FRONTEND_ORIGIN` to the website's address: changes from any other origin
 
 - **Client privacy:** MySQL has no row-level security. Every client query for designs must go through
   `designsFor(db, organizationId)` in `src/modules/studio/designs/repository.ts`. Do not query `db.design` directly from a route.
-- **Versions** are never edited. Each save adds one, so an approval always points at what was approved.
+- **Versions** are never edited once checked or reviewed, so an approval always points at what was approved.
+  Each manual save adds one; the editor's autosave updates the latest unsent version (for 30 minutes).
 - **Market rules** are JSON in `rule_sets`. Add new kinds of check in `src/modules/studio/designs/validate.ts`.
 - **Background work** goes in the `jobs` table with `enqueue`; handlers live in `src/modules/studio/jobs/handlers.ts`.
+  A design's market check runs as soon as it is submitted; the worker re-runs any check that could not
+  run then, retries failed jobs, and removes expired logins.
+- **Teams:** a company's admin invites colleagues from the account page (`/api/studio/team`). The email
+  links to `/studio/join?token=…`; only a hash of the token is stored, and it works for 7 days, once.
 - **Login** uses a random token in an HTTP-only cookie. Only its hash is stored.
 - The database tests **empty** their database. Use a separate one whose name contains `test`:
   `TEST_DATABASE_URL=mysql://user:password@127.0.0.1:3306/olived_studio_test npm test`
@@ -102,8 +107,28 @@ Responses:
 
 ## Storage
 
-Each enquiry is appended as one JSON line to `$DATA_DIR/enquiries.jsonl` (default `data/`, git-ignored).
+With the Studio database set (`DATABASE_URL`), each enquiry is saved in the `enquiries` table, and OLIVED
+admins read it on the Studio admin page (Enquiries), where they mark it as answered. If the database
+cannot be reached, or without `DATABASE_URL`, the enquiry is appended as one JSON line to
+`$DATA_DIR/enquiries.jsonl` (default `data/`, git-ignored) instead, so none is lost.
 Keep that folder outside any public web root.
+
+## Deploying with Docker
+
+```bash
+docker compose up -d --build
+```
+
+[`docker-compose.yml`](docker-compose.yml) runs two containers from the same image:
+
+- **api**: applies new migrations (`prisma migrate deploy`), then starts the server on port 4000.
+- **worker**: `node dist/worker.js`. Keep it running: it retries market checks and cleans expired logins.
+
+Both share the `olived-data` volume at `/app/data` (enquiry backup file, logos and profile pictures),
+so files survive a redeploy. The containers run as the unprivileged `node` user, which owns that folder.
+The database is not in the compose file: set `DATABASE_URL` in `.env` to your MySQL server, and set
+`NODE_ENV=production`, `COOKIE_SECURE=true` and `FRONTEND_ORIGIN` to the website's address.
+If a reverse proxy (nginx, a host's load balancer) is in front, set `TRUST_PROXY=true`.
 
 ## Email
 

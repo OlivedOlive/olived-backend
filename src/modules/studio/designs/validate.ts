@@ -155,7 +155,7 @@ export const rulesSchema = z.object({
 });
 
 export type Rules = z.infer<typeof rulesSchema>;
-export type Issue = { field: string; message: string; severity?: "error" | "warning" };
+export type Issue = { field: string; message: string; severity?: "error" | "warning"; say?: { id: string; values?: Record<string, string | number> } };
 export type CheckResult = {
   label: string;
   status: "pass" | "error" | "warning" | "unverified";
@@ -167,6 +167,13 @@ export type CheckResult = {
    */
   code?: "notPlaced" | "textSize";
   sizes?: Record<string, number>;
+  /**
+   * The same message as an id and its values, so the Studio can show it in the user's language. Only
+   * set for the Studio's own wording; a market's custom message has none and is shown as written.
+   */
+  say?: { id: string; values?: Record<string, string | number> };
+  /** The label is the name of this field (or a layout check): the Studio shows its translated name. */
+  labelKey?: string;
 };
 
 /**
@@ -275,11 +282,13 @@ function layoutResults(elements: LabelElement[], label: { width: number; height:
     || e.x + e.w > label.width - SAFE_MARGIN_MM || e.y + e.h > label.height - SAFE_MARGIN_MM);
   return [
     crossing.length
-      ? { label: "Text across a fold", status: "warning", message: `${crossing.map(name).join(", ")} crosses the edge between two panels and will wrap round the bottle.`, field: crossing[0]!.field }
-      : { label: "Text across a fold", status: "pass", message: "" },
+      ? { label: "Text across a fold", labelKey: "fold", status: "warning", message: `${crossing.map(name).join(", ")} crosses the edge between two panels and will wrap round the bottle.`, field: crossing[0]!.field,
+        say: { id: "fold", values: { blocks: crossing.map(name).join(", ") } } }
+      : { label: "Text across a fold", labelKey: "fold", status: "pass", message: "" },
     outside.length
-      ? { label: "Safety margin", status: "warning", message: `${outside.map(name).join(", ")} is within ${SAFE_MARGIN_MM} mm of the label edge and may be trimmed.`, field: outside[0]!.field }
-      : { label: "Safety margin", status: "pass", message: "" },
+      ? { label: "Safety margin", labelKey: "margin", status: "warning", message: `${outside.map(name).join(", ")} is within ${SAFE_MARGIN_MM} mm of the label edge and may be trimmed.`, field: outside[0]!.field,
+        say: { id: "margin", values: { blocks: outside.map(name).join(", "), mm: SAFE_MARGIN_MM } } }
+      : { label: "Safety margin", labelKey: "margin", status: "pass", message: "" },
   ];
 }
 
@@ -300,19 +309,24 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
 
   for (const check of checks) {
     if (check.when?.organic && !context.organic) continue;
-    const fail = (message: string, field?: string): CheckResult => ({
+    // A required check is named after its field, so its name can be translated.
+    const labelKey = check.kind === "required" && check.label === labelOf(check.field) ? check.field : undefined;
+    const fail = (message: string, field?: string, say?: CheckResult["say"]): CheckResult => ({
       label: check.label, status: check.kind === "advisory" ? "warning" : check.severity ?? "error", message: check.message ?? message, field,
+      ...(say && !check.message ? { say } : {}), ...(labelKey ? { labelKey } : {}),
     });
-    const pass = (field?: string): CheckResult => ({ label: check.label, status: "pass", message: "", field });
+    const pass = (field?: string): CheckResult => ({ label: check.label, status: "pass", message: "", field, ...(labelKey ? { labelKey } : {}) });
 
     switch (check.kind) {
       case "required": {
         const placeholder = value(check.field).match(PLACEHOLDER)?.[0];
         if (!filled(check.field)) {
-          results.push(fail(placeholder ? `${check.label}: replace ${placeholder}.` : `${check.label} is required for this market.`, check.field));
+          results.push(placeholder
+            ? fail(`${check.label}: replace ${placeholder}.`, check.field, { id: "placeholder", values: { placeholder } })
+            : fail(`${check.label} is required for this market.`, check.field, { id: "required" }));
         } else if (arranged && !placed(check.field) && check.field !== "destinationCountry") {
           results.push({ label: check.label, status: check.severity ?? "error", field: check.field, code: "notPlaced",
-            message: `${check.label} is filled in but not on the label. Add it back to the label.` });
+            message: `${check.label} is filled in but not on the label. Add it back to the label.`, say: { id: "notPlaced" }, ...(labelKey ? { labelKey } : {}) });
         } else {
           results.push(pass(check.field));
         }
@@ -322,12 +336,12 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
         const haystack = normalize(value(check.field));
         const ok = (check.any ?? []).length === 0 || check.any!.some((term) => haystack.includes(normalize(term)));
         const all = (check.all ?? []).every((term) => haystack.includes(normalize(term)));
-        results.push(ok && all ? pass(check.field) : fail(`${check.label} is missing.`, check.field));
+        results.push(ok && all ? pass(check.field) : fail(`${check.label} is missing.`, check.field, { id: "missing" }));
         break;
       }
       case "pattern":
         results.push(new RegExp(check.pattern, "iu").test(value(check.field)) || !filled(check.field)
-          ? pass(check.field) : fail(`${check.label} does not match.`, check.field));
+          ? pass(check.field) : fail(`${check.label} does not match.`, check.field, { id: "noMatch" }));
         break;
       case "script": {
         const missing = check.fields.filter((key) => value(key) && !SCRIPTS[check.script].test(value(key)));
@@ -372,10 +386,10 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
           results.push(pass(check.field));
         } else if (!validGtin(number)) {
           results.push({ label: check.label, status: "error", field: check.field,
-            message: `${number} is not a valid GTIN: check the number of digits and the last (check) digit.` });
+            message: `${number} is not a valid GTIN: check the number of digits and the last (check) digit.`, say: { id: "gtinInvalid", values: { number } } });
         } else if (check.brandPrefix && context.olivedBrand && !number.replace(/^0+/, "").replace(/^\d(?=\d{13}$)/, "").startsWith(check.brandPrefix)) {
           results.push({ label: check.label, status: "warning", field: check.field,
-            message: `OLIVED brands use OLIVED's GS1 Tunisia numbers, which start with ${check.brandPrefix}. Check this barcode.` });
+            message: `OLIVED brands use OLIVED's GS1 Tunisia numbers, which start with ${check.brandPrefix}. Check this barcode.`, say: { id: "gtinPrefix", values: { prefix: check.brandPrefix } } });
         } else {
           results.push(pass(check.field));
         }
@@ -389,13 +403,15 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
         if (!filled(check.field)) {
           results.push(pass(check.field)); // The required check reports the empty field.
         } else if (!code) {
-          results.push(fail("Write the control body code, for example TN-BIO-001.", check.field));
+          results.push(fail("Write the control body code, for example TN-BIO-001.", check.field, { id: "controlCode" }));
         } else if (withdrawn) {
           results.push({ label: check.label, status: "error", field: check.field,
-            message: `${withdrawn.name} (${code}) is no longer recognised by the EU for organic imports (${withdrawn.since}). Use your current certifier's code.` });
+            message: `${withdrawn.name} (${code}) is no longer recognised by the EU for organic imports (${withdrawn.since}). Use your current certifier's code.`,
+            say: { id: "controlWithdrawn", values: { name: withdrawn.name, code, since: withdrawn.since } } });
         } else if (toConfirm) {
           results.push({ label: check.label, status: "warning", field: check.field,
-            message: `Confirm that ${toConfirm.name} (${code}) is still recognised by the EU before printing.` });
+            message: `Confirm that ${toConfirm.name} (${code}) is still recognised by the EU before printing.`,
+            say: { id: "controlConfirm", values: { name: toConfirm.name, code } } });
         } else {
           results.push(pass(check.field));
         }
@@ -415,13 +431,14 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
           results.push(small.length === 0 ? pass() : {
             label: check.label, status: check.severity ?? "error", field: small[0]!.field, code: "textSize", sizes,
             message: `Too small: ${small.map((e) => labelOf(e.field!)).join(", ")}. Use at least ${Math.max(...Object.values(sizes))} pt in this typeface. ${check.message ?? ""}`.trim(),
+            say: { id: "textSize", values: { fields: small.map((e) => e.field!).join(","), size: Math.max(...Object.values(sizes)) } },
           });
           break;
         }
         if (context.panelWidthMm === null) {
           results.push({
             label: check.label, status: "unverified",
-            message: "Text height is checked once the supplier dimensions for this bottle size are loaded.",
+            message: "Text height is checked once the supplier dimensions for this bottle size are loaded.", say: { id: "textUnverified" },
           });
           break;
         }
@@ -440,8 +457,8 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
 
   for (const { key, label } of SALES_FIELDS) {
     results.push(filled(key)
-      ? { label, status: "pass", message: "", field: key }
-      : { label, status: "error", message: `${label} is required for this market.`, field: key });
+      ? { label, labelKey: key, status: "pass", message: "", field: key }
+      : { label, labelKey: key, status: "error", message: `${label} is required for this market.`, field: key, say: { id: "required" } });
   }
   return results;
 }
@@ -450,7 +467,7 @@ export function evaluateChecks(content: DesignContent, rules: Rules, context: Ch
 export function checkDesign(content: DesignContent, rules: Rules, context: CheckContext = { organic: false, panelWidthMm: null }): Issue[] {
   return evaluateChecks(content, rules, context)
     .filter((result): result is CheckResult & { status: "error" | "warning" } => result.status === "error" || result.status === "warning")
-    .map(({ field, message, status }) => ({ field: field ?? "", message, ...(status === "warning" ? { severity: "warning" as const } : {}) }));
+    .map(({ field, message, status, say }) => ({ field: field ?? "", message, ...(status === "warning" ? { severity: "warning" as const } : {}), ...(say ? { say } : {}) }));
 }
 
 /** True when nothing blocks submission: warnings alone do not. */
